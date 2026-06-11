@@ -9,6 +9,8 @@
 #include "MidiHelpers.h"
 
 #include "fmt/format.h"
+#include <spdlog/spdlog.h>
+#include <set>
 
 namespace midikraft {
 
@@ -47,6 +49,17 @@ namespace midikraft {
 		int midiIns = MidiInput::getAvailableDevices().size();
 		int midiOuts = MidiOutput::getAvailableDevices().size();
 
+		// Build a set of input names to filter out output-only MIDI destinations before scanning.
+		// Some interfaces expose broadcast ports (e.g. MOTU "All Cables") that appear only as
+		// outputs: sending a detect query there causes duplicate responses on the real input port,
+		// which can confuse device selection and overload the interface firmware.  Any device that
+		// can reply must have a corresponding input port with the same name; if no such input
+		// exists, skip this output during detection.
+		std::set<juce::String> inputNames;
+		for (auto const& dev : MidiInput::getAvailableDevices()) {
+			inputNames.insert(dev.name);
+		}
+
 		// This detector can be enabled on all ins during the scan
 		std::shared_ptr<IsSynth> callback = std::make_shared<IsSynth>(synth_);
 		isSynth_ = callback;
@@ -60,6 +73,16 @@ namespace midikraft {
 		// Now loop over outputs
 		for (int output = 0; output < midiOuts; output++) {
 			if (progressHandler_ && progressHandler_->shouldAbort()) break;
+
+			// Skip output-only destinations — they have no matching input so any response
+			// would arrive on a specific input anyway, producing duplicate detections.
+			auto const& outputDevice = MidiOutput::getAvailableDevices()[output];
+			if (inputNames.find(outputDevice.name) == inputNames.end()) {
+				spdlog::debug("Skipping output-only MIDI destination '{}' during device detection",
+					outputDevice.name.toStdString());
+				continue;
+			}
+
 			callback->restart();
 			if (synth_.needsChannelSpecificDetection()) {
 				// Test all 16 channels
