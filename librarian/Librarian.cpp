@@ -196,7 +196,7 @@ namespace midikraft {
 				MidiController::instance()->addMessageHandler(handle, [this, synth, progressHandler, midiOutput, bankNo](MidiInput* source, const juce::MidiMessage& editBuffer) {
 					ignoreUnused(source);
 					this->handleNextProgramBuffer(midiOutput, synth, progressHandler, editBuffer, bankNo);
-					}, synth->defaultReplyTimeoutMs());
+					}, synth->defaultReplyTimeoutMs(), MidiController::TimeoutActivity::INCLUDE_PARTIAL_SYSEX);
 				handles_.push(handle);
 				downloadNumber_ = SynthBank::startIndexInBank(synth, bankNo);
 				startDownloadNumber_ = downloadNumber_;
@@ -212,7 +212,7 @@ namespace midikraft {
 				MidiController::instance()->addMessageHandler(handle, [this, synth, progressHandler, midiOutput, bankNo](MidiInput* source, const juce::MidiMessage& editBuffer) {
 					ignoreUnused(source);
 					this->handleNextEditBuffer(midiOutput, synth, progressHandler, editBuffer, bankNo);
-					}, synth->defaultReplyTimeoutMs());
+					}, synth->defaultReplyTimeoutMs(), MidiController::TimeoutActivity::INCLUDE_PARTIAL_SYSEX);
 				handles_.push(handle);
 				downloadNumber_ = SynthBank::startIndexInBank(synth, bankNo);
 				startDownloadNumber_ = downloadNumber_;
@@ -976,7 +976,19 @@ namespace midikraft {
 		}
 	}
 
+	bool Librarian::cancelOnTimeout(std::shared_ptr<Synth> synth, ProgressHandler* progressHandler, const juce::MidiMessage& message) {
+		// The MidiController relays a reply timeout as a sentinel message. Patch-by-patch downloads wait for exactly
+		// one reply at a time, so a timeout means the synth dropped or never answered the request: without this the
+		// download would sit waiting forever (the timeout only fires once), and Cancel would never be noticed either.
+		if (!MidiController::isTimeoutMessage(message)) return false;
+		spdlog::warn("Timeout waiting for patch {} from {}, canceling download", downloadNumber_, synth->getName());
+		clearHandlers();
+		if (progressHandler) progressHandler->onCancel();
+		return true;
+	}
+
 	void Librarian::handleNextEditBuffer(std::shared_ptr<SafeMidiOutput> midiOutput, std::shared_ptr<Synth> synth, ProgressHandler* progressHandler, const juce::MidiMessage& editBuffer, MidiBankNumber bankNo) {
+		if (cancelOnTimeout(synth, progressHandler, editBuffer)) return;
 		auto editBufferCapability = midikraft::Capability::hasCapability<EditBufferCapability>(synth);
 		// This message might be a part of a multi-message program dump?
 		if (editBufferCapability) {
@@ -1016,6 +1028,7 @@ namespace midikraft {
 	}
 
 	void Librarian::handleNextProgramBuffer(std::shared_ptr<SafeMidiOutput> midiOutput, std::shared_ptr<Synth> synth, ProgressHandler* progressHandler, const juce::MidiMessage& editBuffer, MidiBankNumber bankNo) {
+		if (cancelOnTimeout(synth, progressHandler, editBuffer)) return;
 		auto programDumpCapability = midikraft::Capability::hasCapability<ProgramDumpCabability>(synth);
 		// This message might be a part of a multi-message program dump?
 		if (programDumpCapability) {
