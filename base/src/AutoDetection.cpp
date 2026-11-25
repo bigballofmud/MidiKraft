@@ -128,7 +128,9 @@ namespace midikraft {
 					synth->getName(), (loc.midiChannel.toOneBasedInt()),  loc.input.name.toStdString(), loc.output.name.toStdString(), loc.midiChannel.toOneBasedInt());
 			}
 
-			// Select the last location (the first one might be the "All" devices which we don't want to address the devices individually)
+			// When a device responds on multiple specific ports, pick the last detected location.
+			// Output-only broadcast ports (e.g. MOTU "All Cables") are filtered out upstream
+			// in FindSynthOnMidiNetwork::run() so they never appear here.
 			size_t loc = locations.size() - 1;
 			synth->setCurrentChannelZeroBased(locations[loc].input, locations[loc].output, locations[loc].midiChannel.toZeroBasedInt());
 
