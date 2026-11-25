@@ -22,6 +22,8 @@
 #include "StreamLoadCapability.h"
 #include "StoredPatchNameCapability.h"
 #include "StoredPatchNumberCapability.h"
+#include "UploadHandshakeCapability.h"
+#include "UploadOperation.h"
 
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
@@ -33,6 +35,11 @@
 
 
 namespace midikraft {
+
+	Synth::~Synth()
+	{
+		activeUpload_.reset();
+	}
 
 	std::optional<int> getEnvIfSet(std::string const& env_name) {
 		auto userValue = juce::SystemStats::getEnvironmentVariable(env_name, "NOTSET");
@@ -133,7 +140,7 @@ namespace midikraft {
 		else {
 			// The other Synth types load message by message
 			TPatchVector results;
-			std::map<std::string, std::shared_ptr<midikraft::DataFile>> programDumpsById;
+			std::map<std::string, int> programDumpCountsById;
 			if (programDumpSynth) {
 				std::deque<MidiMessage> currentProgramDumps;
 				int patchNo = 0;
@@ -150,7 +157,7 @@ namespace midikraft {
 							auto patch = programDumpSynth->patchFromProgramDumpSysex(slidingWindow);
 							if (patch) {
 								results.push_back(patch);
-								programDumpsById[calculateFingerprint(patch)] = patch;
+								programDumpCountsById[calculateFingerprint(patch)]++;
 							}
 							else {
 								spdlog::warn("Error decoding program dump for patch #{}, skipping it. {}", patchNo, Sysex::dumpSysexToString(slidingWindow));
@@ -178,7 +185,7 @@ namespace midikraft {
 							auto patch = editBufferSynth->patchFromSysex(slidingWindow);
 							if (patch) {
 								auto id = calculateFingerprint(patch);
-								if (programDumpsById.find(id) == programDumpsById.end()) {
+								if (programDumpCountsById.find(id) == programDumpCountsById.end()) {
 									results.push_back(patch);
 								}
 								else {
@@ -197,21 +204,53 @@ namespace midikraft {
 			}
 
 			if (bankDumpSynth) {
+				// Start every offline parse with clean protocol state. Stateful adaptations use an
+				// empty message as the same reset sentinel the live downloader sends on timeout.
+				bankDumpSynth->isMessagePartOfBankDump(MidiController::makeTimeoutMessage());
 				std::deque<MidiMessage> currentBank;
+				// Some bank responses are streams of valid program dumps. Match them one-for-one so identical bank slots are preserved.
+				auto unmatchedProgramDumpCountsById = programDumpCountsById;
 				// Try to parse and load these messages as a bank dump
 				for (auto message : sysexMessages) {
-					if (bankDumpSynth->isBankDump(message)) {
+					auto partReply = bankDumpSynth->isMessagePartOfBankDump(message);
+					// During offline file parsing there is no MIDI output to send handshake replies.
+					if (partReply.isPartOfBankDump) {
 						currentBank.push_back(message);
 						if (currentBank.size() > maxNumberMessagesPerBank_) {
 							spdlog::debug("Dropping message during parsing as potential number of MIDI messages per patch is larger than {}", maxNumberMessagesPerPatch_);
 							currentBank.pop_front();
 						}
 						std::vector<MidiMessage> slidingWindow(currentBank.begin(), currentBank.end());
-						if (bankDumpSynth->isBankDumpFinished(slidingWindow)) {
+						auto finishedReply = bankDumpSynth->bankDumpFinishedWithReply(slidingWindow);
+						if (finishedReply.isFinished && finishedReply.wasSuccessful) {
 							auto morePatches = bankDumpSynth->patchesFromSysexBank(slidingWindow);
-							spdlog::info("Loaded bank dump with {} patches", morePatches.size());
-							std::copy(morePatches.begin(), morePatches.end(), std::back_inserter(results));
+							int duplicates = 0;
+							int patchNo = 0;
+							for (auto const& patch : morePatches) {
+								if (!patch) {
+									spdlog::warn("Error decoding bank dump for patch #{}, skipping it.", patchNo);
+									patchNo++;
+									continue;
+								}
+								auto id = calculateFingerprint(patch);
+								auto programDumpCount = unmatchedProgramDumpCountsById.find(id);
+								if (programDumpCount != unmatchedProgramDumpCountsById.end() && programDumpCount->second > 0) {
+									programDumpCount->second--;
+									duplicates++;
+								}
+								else {
+									results.push_back(patch);
+								}
+								patchNo++;
+							}
+							spdlog::info("Loaded bank dump with {} patches, ignored {} already parsed as program dumps", morePatches.size(), duplicates);
 							currentBank.clear();
+						}
+						else if (finishedReply.isFinished) {
+							// A rejected bank is terminal too. Do not let its partial messages or
+							// protocol state contaminate a later bank in the same file.
+							currentBank.clear();
+							bankDumpSynth->isMessagePartOfBankDump(MidiController::makeTimeoutMessage());
 						}
 					}
 				}
@@ -345,26 +384,66 @@ namespace midikraft {
 
 	void Synth::sendDataFileToSynth(std::shared_ptr<DataFile> dataFile, std::shared_ptr<SendTarget> target)
 	{
-		auto messages = dataFileToSysex(dataFile, target);
-		if (!messages.empty()) {
-			auto midiLocation = midikraft::Capability::hasCapability<MidiLocationCapability>(this);
-			if (midiLocation && !messages.empty()) {
-				if (midiLocation->channel().isValid()) {
-					auto outputName = midiLocation->midiOutput().name.toStdString();
-					spdlog::debug("Data file sent is '{}' for synth {} to device {}", nameForPatch(dataFile), getName(), outputName);
-					MidiController::instance()->enableMidiOutput(midiLocation->midiOutput());
-					sendBlockOfMessagesToSynth(midiLocation->midiOutput(), messages);
-				}
-				else {
-					spdlog::error("Synth {} has no valid channel and output defined, don't know where to send!", getName());
-				}
+		sendDataFileToSynthAsync(std::move(dataFile), std::move(target), [synthName = getName()](const UploadResult& result) {
+			if (!result.successful()) {
+				spdlog::error("Upload to {} failed: {}", synthName, result.message);
 			}
+		});
+	}
+
+	void Synth::sendDataFileToSynthAsync(std::shared_ptr<DataFile> dataFile, std::shared_ptr<SendTarget> target, std::function<void(const UploadResult&)> finished)
+	{
+		auto messages = dataFileToSysex(dataFile, target);
+		if (messages.empty()) {
+			if (finished) finished({ UploadResult::Status::ADAPTATION_ERROR, "empty_upload", "The upload produced no MIDI messages" });
+			return;
 		}
+		spdlog::debug("Sending data file '{}' to synth {}", nameForPatch(dataFile), getName());
+		sendMessagesToSynthWithUploadHandshake(std::move(messages), std::move(finished));
+	}
+
+	void Synth::sendMessagesToSynthWithUploadHandshake(std::vector<MidiMessage> messages, std::function<void(const UploadResult&)> finished)
+	{
+		if (activeUpload_ && activeUpload_->active()) {
+			if (finished) finished({ UploadResult::Status::BUSY, "upload_busy", "Another upload to this synth is still active" });
+			return;
+		}
+
+		auto midiLocation = midikraft::Capability::hasCapability<MidiLocationCapability>(this);
+		if (!midiLocation || !midiLocation->channel().isValid()) {
+			if (finished) finished({ UploadResult::Status::TRANSPORT_ERROR, "missing_midi_location", "The synth has no valid MIDI channel and output" });
+			return;
+		}
+
+		auto handshake = midikraft::Capability::hasCapability<UploadHandshakeCapability>(this);
+		if (!handshake) {
+			if (!prepareMidiOutputForUpload(midiLocation->midiOutput())) {
+				if (finished) finished({ UploadResult::Status::TRANSPORT_ERROR, "missing_midi_output", "The configured MIDI output is unavailable" });
+				return;
+			}
+			sendBlockOfMessagesToSynth(midiLocation->midiOutput(), messages);
+			if (finished) finished({ UploadResult::Status::SENT_WITHOUT_ACKNOWLEDGEMENT, {}, {}, messages.size(), false });
+			return;
+		}
+
+		activeUpload_ = UploadOperation::start(
+			this, midiLocation->midiInput(), midiLocation->midiOutput(), handshake,
+			std::move(messages), std::move(finished));
+	}
+
+	void Synth::cancelActiveUpload()
+	{
+		if (activeUpload_ && activeUpload_->active()) activeUpload_->cancel();
 	}
 
 	void Synth::sendBlockOfMessagesToSynth(juce::MidiDeviceInfo const& midiOutput, std::vector<MidiMessage> const& buffer)
 	{
 		MidiController::instance()->getMidiOutput(midiOutput)->sendBlockOfMessagesFullSpeed(buffer);
+	}
+
+	bool Synth::prepareMidiOutputForUpload(juce::MidiDeviceInfo const& midiOutput)
+	{
+		return MidiController::instance()->enableMidiOutput(midiOutput);
 	}
 
 

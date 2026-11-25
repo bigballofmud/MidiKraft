@@ -16,14 +16,19 @@
 
 namespace midikraft {
 
-	SafeMidiOutput::SafeMidiOutput(MidiController *controller, MidiOutput *midiOutput) :
-		midiOut_(midiOutput), controller_(controller)
+	SafeMidiOutput::SafeMidiOutput(MidiController *controller, std::shared_ptr<MidiOutput> midiOutput) :
+		midiOut_(std::move(midiOutput)), controller_(controller)
 	{
 	}
 
 	MidiMessage MidiController::makeTimeoutMessage()
 	{
-		return MidiMessage();
+		// JUCE's default MidiMessage is an empty SysEx frame (F0 F7), not a
+		// zero-length message. The raw-data constructor requires a positive length;
+		// use the parser's invalid-status result to construct an empty message safely.
+		const uint8 noStatus = 0;
+		int bytesUsed = 0;
+		return MidiMessage(&noStatus, 1, bytesUsed, 0, 0.0, false);
 	}
 
 	bool MidiController::isTimeoutMessage(const MidiMessage& message)
@@ -32,11 +37,20 @@ namespace midikraft {
 	}
 
 	void SafeMidiOutput::sendMessageNow(const MidiMessage& message) {
+		sendMessageNow(message, true);
+	}
+
+	void SafeMidiOutput::sendMessageNow(const MidiMessage& message, bool mirrorToSecondary) {
 		if (midiOut_) {
 			// Suppress empty sysex messages, they seem to confuse vintage hardware (e.g the Kawai K3 in particular)
 			if (!(message.isSysEx() && message.getSysExDataSize() == 0)) {
-				controller_->logMidiMessage(message, midiOut_->getName(), true);
 				midiOut_->sendMessageNow(message);
+				if (mirrorToSecondary) {
+					controller_->midiMessageSent(message, midiOut_->getDeviceInfo());
+				}
+				else {
+					controller_->logMidiMessage(message, midiOut_->getName(), true);
+				}
 			}
 		}
 	}
@@ -52,11 +66,11 @@ namespace midikraft {
 	void SafeMidiOutput::sendBlockOfMessagesFullSpeed(const MidiBuffer& buffer) {
 		if (midiOut_) {
 			MidiBuffer filtered = MidiHelpers::removeEmptySysexMessages(buffer);
+			midiOut_->sendBlockOfMessagesNow(filtered);
 			for (auto message : filtered) {
 				auto m = message.getMessage();
-				controller_->logMidiMessage(m, midiOut_->getName(), true);
+				controller_->midiMessageSent(m, midiOut_->getDeviceInfo());
 			}
-			midiOut_->sendBlockOfMessagesNow(filtered);
 		}
 	}
 
@@ -66,7 +80,7 @@ namespace midikraft {
 			for (const auto& message : buffer) {
 				if (MidiHelpers::isEmptySysex(message)) continue;
 				midiOut_->sendMessageNow(message);
-				controller_->logMidiMessage(message, midiOut_->getName(), true);
+				controller_->midiMessageSent(message, midiOut_->getDeviceInfo());
 			}
 		}
 	}
@@ -78,7 +92,7 @@ namespace midikraft {
 				if (MidiHelpers::isEmptySysex(message)) continue;
 				Thread::sleep(millisecondsWait);
 				midiOut_->sendMessageNow(message);
-				controller_->logMidiMessage(message, midiOut_->getName(), true);
+				controller_->midiMessageSent(message, midiOut_->getDeviceInfo());
 			}
 		}
 	}
@@ -149,6 +163,53 @@ namespace midikraft {
 		}
 	}
 
+	void MidiController::setSecondaryMidiOutput(juce::MidiDeviceInfo const& output)
+	{
+		std::function<void(const MidiMessage&)> sender;
+		if (output.identifier.isNotEmpty()) {
+			auto midiOutput = getMidiOutput(output);
+			if (midiOutput->isValid()) {
+				sender = [midiOutput](const MidiMessage& message) {
+					midiOutput->sendMessageNow(message, false);
+				};
+			}
+		}
+		ScopedLock lock(secondaryMidiOutputLock_);
+		secondaryMidiOutputIdentifier_ = output.identifier;
+		secondaryMidiSender_ = std::move(sender);
+	}
+
+	bool MidiController::sendToSecondaryMidiOut(std::vector<MidiMessage> const& messages)
+	{
+		std::function<void(const MidiMessage&)> sender;
+		{
+			ScopedLock lock(secondaryMidiOutputLock_);
+			sender = secondaryMidiSender_;
+		}
+		if (!sender) return false;
+		for (const auto& message : messages) {
+			if (message.getRawDataSize() > 0 && !MidiHelpers::isEmptySysex(message)) {
+				sender(message);
+			}
+		}
+		return true;
+	}
+
+	void MidiController::midiMessageSent(const MidiMessage& message, juce::MidiDeviceInfo const& output)
+	{
+		std::function<void(const MidiMessage&)> sender;
+		{
+			ScopedLock lock(secondaryMidiOutputLock_);
+			// Device identifiers distinguish ports even when their display names match.
+			if (output.identifier != secondaryMidiOutputIdentifier_) {
+				sender = secondaryMidiSender_;
+			}
+		}
+		if (sender) sender(message);
+		// Filtering the log must never affect transmission.
+		logMidiMessage(message, output.name, true);
+	}
+
 	bool MidiController::enableMidiOutput(juce::MidiDeviceInfo const &newOutput)
 	{
 		if (newOutput.identifier.isEmpty()) return false;
@@ -161,7 +222,7 @@ namespace midikraft {
 					auto newDevice = juce::MidiOutput::openDevice(device.identifier);
 					if (newDevice) {
 						// Take responsibility for the lifetime of the returned output
-						newDevice.swap(outputsOpen_[newOutput.identifier]);
+						outputsOpen_[newOutput.identifier] = std::move(newDevice);
 						spdlog::trace("MIDI output {} opened with ID {}", newOutput.name, device.identifier);
 						return true;
 					}
@@ -190,13 +251,28 @@ namespace midikraft {
 					return safeOutputs_[midiOutput.identifier];
 				}
 			}
-			safeOutputs_[midiOutput.identifier] = std::make_shared<SafeMidiOutput>(this, outputsOpen_[midiOutput.identifier].get());
+			safeOutputs_[midiOutput.identifier] = std::make_shared<SafeMidiOutput>(this, outputsOpen_[midiOutput.identifier]);
 		}
 		return safeOutputs_[midiOutput.identifier];
 	}
 
-	bool MidiController::enableMidiInput(juce::MidiDeviceInfo const& toEnable)
-	{
+	bool MidiController::enableMidiInput(juce::MidiDeviceInfo const& toEnable) {
+		return inputOwnership_.enable(toEnable.identifier, [this, &toEnable]() { return startMidiInput(toEnable); });
+	}
+
+	void MidiController::disableMidiInput(juce::MidiDeviceInfo const &input) {
+		inputOwnership_.disable(input.identifier, [this, &input]() { stopMidiInput(input); });
+	}
+
+	bool MidiController::acquireMidiInput(juce::MidiDeviceInfo const &input) {
+		return inputOwnership_.acquire(input.identifier, [this, &input]() { return startMidiInput(input); });
+	}
+
+	void MidiController::releaseMidiInput(juce::MidiDeviceInfo const &input) {
+		inputOwnership_.release(input.identifier, [this, &input]() { stopMidiInput(input); });
+	}
+
+	bool MidiController::startMidiInput(juce::MidiDeviceInfo const& toEnable) {
 		// Do not and never open a MIDI Input with an empty identifier, as this is a "catch all" function for JUCE, and you suddenly get duplicated messages everywhere!
 		if (toEnable.identifier.isEmpty()) return false;
 
@@ -228,7 +304,7 @@ namespace midikraft {
 		return false;
 	}
 
-	void MidiController::disableMidiInput(juce::MidiDeviceInfo const& toDisable) {
+	void MidiController::stopMidiInput(juce::MidiDeviceInfo const& toDisable) {
 		if (toDisable.identifier.isEmpty()) return;
 
 		// Has this device ever been opened?
@@ -239,6 +315,10 @@ namespace midikraft {
 			spdlog::trace("MIDI input {} stopped, id {}", toDisable.name, toDisable.identifier);
 			inputsOpen_[toDisable.identifier]->stop();
 		}
+	}
+
+	bool MidiController::isMidiInputEnabled(juce::MidiDeviceInfo const &input) const {
+		return inputOwnership_.isEnabled(input.identifier);
 	}
 
 	// These methods handle callbacks from the midi device
@@ -254,7 +334,8 @@ namespace midikraft {
 			for (auto& handler : messageHandlers_) {
 				auto& entry = handler.second;
 				entry.lastActivityMs = now;
-				entry.timeoutTriggered = false;
+				entry.timeoutState = TimeoutState::ACTIVE;
+				entry.activityGeneration++;
 				newhandlers.push_back(entry.callback);
 			}
 		}
@@ -264,6 +345,21 @@ namespace midikraft {
 	}
 
 	void MidiController::handlePartialSysexMessage(MidiInput* source, const uint8* messageData, int numBytesSoFar, double timestamp) {
+		// JUCE only delivers the completed MidiMessage after the terminating F7. Until then, each partial
+		// packet is receive activity for handlers that opted into tracking long SysEx transfers.
+		auto now = Time::getMillisecondCounter();
+		{
+			ScopedLock lock(messageHandlerList_);
+			for (auto& handler : messageHandlers_) {
+				auto& entry = handler.second;
+				if (entry.timeoutActivity == TimeoutActivity::INCLUDE_PARTIAL_SYSEX) {
+					entry.lastActivityMs = now;
+					entry.timeoutState = TimeoutState::ACTIVE;
+					entry.activityGeneration++;
+				}
+			}
+		}
+
 		// Call all currently registered handlers, but make sure to iterate over a copy of the list as it might get modified while the handlers run
 		// First the new style handlers;
 		std::vector<MidiDataCallback> newhandlers;
@@ -286,20 +382,25 @@ namespace midikraft {
 		
 		// Check if all open devices are still there, else stop them and delete them
 		//TODO Could I use the new set knownDevices_ here to an advantage?
-		std::vector<String> toDelete;
-		auto inputDevices = currentInputs(false);
-		for (auto input = inputsOpen_.begin(); input != inputsOpen_.end(); input++) {
-			if (std::none_of(inputDevices.cbegin(), inputDevices.cend(), [input](juce::MidiDeviceInfo const& info) { return info.identifier == input->first;  })) {
-				// Nope, that one is gone, closing it!
-				spdlog::info("MIDI Input unplugged", input->second->getName());
-				input->second.reset();
-				toDelete.push_back(input->first);
-				dirty = true;
+		std::set<juce::MidiDeviceInfo> inputDevices;
+		{
+			ScopedLock lock(inputOwnership_.lock_);
+			inputDevices = currentInputs(false);
+			std::vector<String> toDelete;
+			for (auto input = inputsOpen_.begin(); input != inputsOpen_.end(); input++) {
+				if (std::none_of(inputDevices.cbegin(), inputDevices.cend(), [input](juce::MidiDeviceInfo const& info) { return info.identifier == input->first;  })) {
+					// Nope, that one is gone, closing it!
+					spdlog::info("MIDI Input unplugged", input->second->getName());
+					input->second.reset();
+					inputOwnership_.disconnected(input->first);
+					toDelete.push_back(input->first);
+					dirty = true;
+				}
 			}
-		}
 
-		for (auto del : toDelete) {
-			inputsOpen_.erase(del);
+			for (auto del : toDelete) {
+				inputsOpen_.erase(del);
+			}
 		}
 
 		// Check if any new devices came up
@@ -320,6 +421,11 @@ namespace midikraft {
 		for (auto output = outputsOpen_.begin(); output != outputsOpen_.end(); output++) {
 			if (std::none_of(outputDevices.cbegin(), outputDevices.cend(), [output](juce::MidiDeviceInfo const& info) { return info.identifier == output->first;  })) {
 				spdlog::info("MIDI Output {} unplugged", output->second->getName());
+				{
+					ScopedLock lock(secondaryMidiOutputLock_);
+					if (output->first == secondaryMidiOutputIdentifier_) secondaryMidiSender_ = {};
+				}
+				// An in-flight secondary send retains the device until it returns.
 				output->second.reset();
 				toDeleteOutput.push_back(output->first);
 				dirty = true;
@@ -348,33 +454,60 @@ namespace midikraft {
 			sendChangeMessage();
 		}
 
-		// Timeout handling for registered callbacks
-		std::vector<MidiCallback> timeoutCallbacks;
-		auto now = Time::getMillisecondCounter();
-		{
-			ScopedLock lock(messageHandlerList_);
-			for (auto& handler : messageHandlers_) {
-				auto& entry = handler.second;
-				if (entry.timeoutMs > 0 && !entry.timeoutTriggered) {
-					if (now - entry.lastActivityMs >= static_cast<uint32>(entry.timeoutMs)) {
-						entry.timeoutTriggered = true;
-						entry.lastActivityMs = now;
-						spdlog::warn("MIDI controller timeout reached; dispatching timeout sentinel to handler");
-						timeoutCallbacks.push_back(entry.callback);
-					}
-				}
-			}
-		}
+		// Keep the handle and activity generation so a partial SysEx packet arriving while callbacks
+		// are being prepared can invalidate a stale timeout.
+		auto pendingTimeouts = collectExpiredHandlers(Time::getMillisecondCounter());
 
 		// Use any available input as a placeholder for the timeout notification; handlers that compare names will ignore it
 		MidiInput* placeholderInput = nullptr;
-		if (!inputsOpen_.empty()) {
-			placeholderInput = inputsOpen_.begin()->second.get();
+		{
+			ScopedLock lock(inputOwnership_.lock_);
+			if (!inputsOpen_.empty()) {
+				placeholderInput = inputsOpen_.begin()->second.get();
+			}
 		}
 
-		for (auto const& handler : timeoutCallbacks) {
-			handler(placeholderInput, makeTimeoutMessage());
+		for (auto const& pending : pendingTimeouts) {
+			// The locked transition to DISPATCHING is the linearization point between MIDI activity and
+			// timeout delivery. Activity before it cancels PENDING; activity after it cannot revoke dispatch.
+			auto handler = beginTimeoutDispatch(pending);
+			if (handler) {
+				spdlog::warn("MIDI controller timeout reached; dispatching timeout sentinel to handler");
+				handler(placeholderInput, makeTimeoutMessage());
+			}
 		}
+	}
+
+	std::vector<MidiController::PendingTimeout> MidiController::collectExpiredHandlers(uint32 now)
+	{
+		std::vector<PendingTimeout> result;
+		ScopedLock lock(messageHandlerList_);
+		for (auto& handler : messageHandlers_) {
+			auto& entry = handler.second;
+			if (entry.timeoutMs > 0 && entry.timeoutState == TimeoutState::ACTIVE
+				&& now - entry.lastActivityMs >= static_cast<uint32>(entry.timeoutMs)) {
+				entry.timeoutState = TimeoutState::PENDING;
+				result.push_back(PendingTimeout{ handler.first, entry.activityGeneration });
+			}
+		}
+		return result;
+	}
+
+	MidiCallback MidiController::beginTimeoutDispatch(PendingTimeout const& pending)
+	{
+		ScopedLock lock(messageHandlerList_);
+		auto handler = messageHandlers_.find(pending.handle);
+		if (handler == messageHandlers_.end()) {
+			return {};
+		}
+
+		auto& entry = handler->second;
+		if (entry.timeoutState != TimeoutState::PENDING || entry.activityGeneration != pending.activityGeneration) {
+			return {};
+		}
+
+		entry.timeoutState = TimeoutState::DISPATCHING;
+		return entry.callback;
 	}
 
 	std::set<juce::MidiDeviceInfo> MidiController::currentInputs(bool withHistory)
@@ -451,9 +584,9 @@ namespace midikraft {
 		return MidiDeviceInfo(name, "");
 	}
 
-	void MidiController::addMessageHandler(HandlerHandle const &handle, MidiCallback handler, int timeoutMs) {
+	void MidiController::addMessageHandler(HandlerHandle const &handle, MidiCallback handler, int timeoutMs, TimeoutActivity timeoutActivity) {
 		ScopedLock lock(messageHandlerList_);
-		messageHandlers_.insert(std::make_pair(handle, HandlerEntry{ handler, timeoutMs, Time::getMillisecondCounter(), false }));
+		messageHandlers_.insert(std::make_pair(handle, HandlerEntry{ handler, timeoutMs, Time::getMillisecondCounter(), TimeoutState::ACTIVE, timeoutActivity, 0 }));
 	}
 
 	bool MidiController::removeMessageHandler(HandlerHandle const &handle) {
