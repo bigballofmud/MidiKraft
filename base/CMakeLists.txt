@@ -45,6 +45,7 @@ set(Sources
 	include/Patch.h src/Patch.cpp
 	include/PatchEventCapability.h
 	include/PatchTextCapability.h
+	include/PatchParametersCapability.h
 	include/ProgramDumpCapability.h
 	include/ReadonlySoundExpander.h src/ReadonlySoundExpander.cpp
 	include/SendsProgramChangeCapability.h
