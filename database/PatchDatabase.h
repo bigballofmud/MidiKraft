@@ -67,6 +67,8 @@ namespace midikraft {
 		bool switchDatabaseFile(std::string const &newDatabaseFile, OpenMode mode);
 
 		int getPatchesCount(PatchFilter filter);
+		// Zero-based position of the patch in the list getPatches(filter, ...) returns, or -1 if the filter excludes it
+		int getPatchIndex(PatchFilter filter, PatchHolder const& patch);
 		bool getSinglePatch(std::shared_ptr<Synth> synth, std::string const& md5, std::vector<PatchHolder>& result);
 		std::vector<MidiProgramNumber> getBankPositions(std::shared_ptr<Synth> synth, std::string const& md5);
 		std::vector<std::pair<std::string, std::string>> getListsForPatch(std::string const& synth, std::string const& md5);

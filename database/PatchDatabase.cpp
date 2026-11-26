@@ -846,6 +846,27 @@ namespace midikraft {
 			return 0;
 		}
 
+		int getPatchIndex(PatchFilter filter, std::string const& synthName, std::string const& md5) {
+			// Same filter and ordering as getPatches, but reading only the keys, so the position matches what the paged list shows
+			bool needsImportOrdering = filter.orderBy == PatchOrdering::Order_by_Import_id;
+			std::string selectStatement = fmt::format("{} SELECT patches.synth, patches.md5 FROM patches {} {} {}", buildCTE(filter), buildJoinClause(filter, false, needsImportOrdering), buildWhereClause(filter, true), buildOrderClause(filter));
+			try {
+				SQLite::Statement query(db_, selectStatement.c_str());
+				bindWhereClause(query, filter);
+				int index = 0;
+				while (query.executeStep()) {
+					if (query.getColumn(0).getString() == synthName && query.getColumn(1).getString() == md5) {
+						return index;
+					}
+					index++;
+				}
+			}
+			catch (SQLite::Exception& ex) {
+				spdlog::error("DATABASE ERROR in getPatchIndex: SQL Exception {}", ex.what());
+			}
+			return -1;
+		}
+
 		std::vector<CategoryCount> getCategoryCounts(PatchFilter filter) {
 			std::vector<CategoryCount> result;
 			try {
@@ -2175,6 +2196,12 @@ namespace midikraft {
 	int PatchDatabase::getPatchesCount(PatchFilter filter)
 	{
 		return impl->getPatchesCount(filter);
+	}
+
+	int PatchDatabase::getPatchIndex(PatchFilter filter, PatchHolder const& patch)
+	{
+		if (!patch.synth()) return -1;
+		return impl->getPatchIndex(filter, patch.synth()->getName(), patch.md5());
 	}
 
 	std::vector<CategoryCount> PatchDatabase::getCategoryCounts(PatchFilter filter)
