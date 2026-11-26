@@ -20,6 +20,7 @@ namespace midikraft {
 		std::optional<int> maxValue;
 		std::string text;  // Display text; the value as a number when the synth gives none
 		std::vector<std::string> options; // Optional display text for each value from minValue upwards, for choice parameters
+		bool editable = true; // False for parameters that can only be shown
 	};
 
 	using PatchParameters = std::vector<PatchParameter>;
