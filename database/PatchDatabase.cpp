@@ -846,6 +846,19 @@ namespace midikraft {
 			return 0;
 		}
 
+		bool hasPatchNamed(std::string const& synthName, std::string const& name) {
+			try {
+				SQLite::Statement query(db_, "SELECT 1 FROM patches WHERE synth = :SYN AND name = :NAM LIMIT 1");
+				query.bind(":SYN", synthName);
+				query.bind(":NAM", name);
+				return query.executeStep();
+			}
+			catch (SQLite::Exception& ex) {
+				spdlog::error("DATABASE ERROR in hasPatchNamed: SQL Exception {}", ex.what());
+			}
+			return false;
+		}
+
 		int getPatchIndex(PatchFilter filter, std::string const& synthName, std::string const& md5) {
 			// Same filter and ordering as getPatches, but reading only the keys, so the position matches what the paged list shows
 			bool needsImportOrdering = filter.orderBy == PatchOrdering::Order_by_Import_id;
@@ -2196,6 +2209,11 @@ namespace midikraft {
 	int PatchDatabase::getPatchesCount(PatchFilter filter)
 	{
 		return impl->getPatchesCount(filter);
+	}
+
+	bool PatchDatabase::hasPatchNamed(std::string const& synthName, std::string const& name)
+	{
+		return impl->hasPatchNamed(synthName, name);
 	}
 
 	int PatchDatabase::getPatchIndex(PatchFilter filter, PatchHolder const& patch)
