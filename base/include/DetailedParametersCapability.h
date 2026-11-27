@@ -16,6 +16,8 @@ namespace midikraft {
 	class DetailedParametersCapability {
 	public:
 		virtual std::vector<std::shared_ptr<SynthParameterDefinition>> allParameterDefinitions() const = 0;
+		// Optional heading for a parameter, e.g. the section of the synth it belongs to
+		virtual std::string parameterGroup(SynthParameterDefinition const& definition) const { (void)definition; return {}; }
 	};
 
 	enum ParamType {
