@@ -441,6 +441,11 @@ namespace midikraft {
 		MidiController::instance()->getMidiOutput(midiOutput)->sendBlockOfMessagesFullSpeed(buffer);
 	}
 
+	int Synth::generalMessageDelayMs() const
+	{
+		return 0;
+	}
+
 	bool Synth::prepareMidiOutputForUpload(juce::MidiDeviceInfo const& midiOutput)
 	{
 		return MidiController::instance()->enableMidiOutput(midiOutput);

@@ -68,6 +68,8 @@ namespace midikraft {
 		void sendMessagesToSynthWithUploadHandshake(std::vector<MidiMessage> messages, std::function<void(const UploadResult&)> finished);
 		void cancelActiveUpload();
 		virtual void sendBlockOfMessagesToSynth(juce::MidiDeviceInfo const &midiOutput, std::vector<MidiMessage> const& buffer);
+		// Pause sendBlockOfMessagesToSynth makes before each message, in ms; 0 means full speed
+		virtual int generalMessageDelayMs() const;
 
 		// Maximum receive inactivity (ms) for request/response operations; override per synth as needed.
 		// The total response duration may be longer while MIDI data continues to arrive.
